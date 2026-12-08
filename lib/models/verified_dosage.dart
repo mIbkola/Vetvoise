@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 /// Верифицированная дозировка конкретного препарата (по торговому названию)

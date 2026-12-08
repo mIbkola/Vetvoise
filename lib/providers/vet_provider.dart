@@ -248,6 +248,7 @@ class VetProvider {
   CalcDrug? _selectedCalcDrug;
   RegistryDrug? _selectedRegistryDrug;
   double _weight = 0;
+  int _herdCount = 1;
   DoseResult _result = const DoseResult();
   AdministrationMethod? _selectedMethod;
   
@@ -279,6 +280,7 @@ class VetProvider {
   PregnancyPeriod get pregnancyPeriod => _pregnancyPeriod;
   int get ageMonths => _ageMonths;
   double get weight => _weight;
+  int get herdCount => _herdCount;
   String get searchQuery => _searchQuery;
   
   // === НОВОЕ: Геттеры для новых баз ===
@@ -856,6 +858,13 @@ class VetProvider {
     );
   }
 
+  void setHerdCount(int count) {
+    final c = count < 1 ? 1 : (count > 100000 ? 100000 : count);
+    if (c == _herdCount) return;
+    _herdCount = c;
+    _recalculate();
+  }
+
   void setWeight(double w) {
     _weight = w;
     _validateWeight(w);
@@ -1056,7 +1065,56 @@ class VetProvider {
 
   /// Поиск препарата по названию/МНН.
   /// Если животное выбрано — сначала ищет среди препаратов для него.
+  List<CalcDrug> findDrugCandidates(String name, {int limit = 8}) {
+    final lower = name.toLowerCase().trim();
+    final animalName = selectedAnimal?.name;
+    if (_calcDatabase == null || lower.isEmpty) return const [];
+
+    final matches = <CalcDrug>[];
+    final seen = <String>{};
+    void add(CalcDrug d) {
+      final key = '${d.name.toLowerCase()}|${d.inn.toLowerCase()}';
+      if (seen.add(key)) matches.add(d);
+    }
+
+    bool isExact(CalcDrug d) => d.name.toLowerCase() == lower || d.inn.toLowerCase() == lower;
+    bool contains(CalcDrug d) => d.name.toLowerCase().contains(lower) || d.inn.toLowerCase().contains(lower);
+
+    for (final d in _calcDatabase!.drugs) {
+      if (animalName != null && !d.isForAnimal(animalName)) continue;
+      if (isExact(d)) add(d);
+    }
+    for (final d in _calcDatabase!.drugs) {
+      if (isExact(d)) add(d);
+    }
+    for (final d in _calcDatabase!.drugs) {
+      if (animalName != null && !d.isForAnimal(animalName)) continue;
+      if (contains(d)) add(d);
+    }
+    for (final d in _calcDatabase!.drugs) {
+      if (contains(d)) add(d);
+    }
+    if (matches.isEmpty) {
+      for (final d in _calcDatabase!.drugs) {
+        final innLower = d.inn.toLowerCase();
+        if (innLower.length >= 5 && innLower.length >= (lower.length * 0.6) && lower.contains(innLower)) {
+          add(d);
+        }
+      }
+    }
+    return matches.take(limit).toList();
+  }
+
   bool findDrugByName(String name) {
+    final matches = findDrugCandidates(name, limit: 2);
+    if (matches.length == 1) {
+      selectDrug(matches.first);
+      return true;
+    }
+    if (matches.length > 1) {
+      // Несколько совпадений — не угадываем.
+      return false;
+    }
     final lower = name.toLowerCase().trim();
     final animalName = selectedAnimal?.name;
     
@@ -1190,6 +1248,11 @@ class VetProvider {
       buffer.write('${_result.drugName}: ');
       buffer.write('${_result.formattedVolume} ');
       buffer.write('${_result.method}. ');
+      if (_herdCount > 1) {
+        final total = _result.volume * _herdCount;
+        final totalStr = total == total.roundToDouble() ? total.toInt().toString() : total.toStringAsFixed(2);
+        buffer.write('На $_herdCount голов: $totalStr ${_result.unit}. ');
+      }
       
       if (_result.frequency.isNotEmpty) {
         buffer.write('${_result.frequency}. ');

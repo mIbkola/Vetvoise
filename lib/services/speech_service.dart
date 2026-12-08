@@ -32,6 +32,8 @@ class SpeechService {
   StreamSubscription<String>? _gigaAmResultSub;
   StreamSubscription<String>? _gigaAmStateSub;
   StreamSubscription<String>? _gigaAmErrorSub;
+  Timer? _continuousRestartTimer;
+  bool _restartScheduled = false;
 
   // Геттеры
   bool get isSTTReady => _isSTTReady;
@@ -47,11 +49,13 @@ class SpeechService {
   final StreamController<bool> _onListeningStateChanged = StreamController<bool>.broadcast();
   final StreamController<String> _onError = StreamController<String>.broadcast();
   final StreamController<VoiceCommand> _onCommand = StreamController<VoiceCommand>.broadcast();
+  final StreamController<bool> _onSpeakingStateChanged = StreamController<bool>.broadcast();
 
   Stream<String> get onWordsRecognized => _onWordsRecognized.stream;
   Stream<bool> get onListeningStateChanged => _onListeningStateChanged.stream;
   Stream<String> get onError => _onError.stream;
   Stream<VoiceCommand> get onCommand => _onCommand.stream;
+  Stream<bool> get onSpeakingStateChanged => _onSpeakingStateChanged.stream;
 
   /// Инициализация STT
   Future<bool> initializeSTT() async {
@@ -202,6 +206,9 @@ class SpeechService {
     // распознаёт собственную озвучку (самопрослушивание).
     if (_isSpeaking) {
       debugPrint('🎤 TTS говорит — запуск STT отложен до конца озвучки');
+      if (_continuousMode) {
+        _scheduleContinuousRestart(milliseconds: 400);
+      }
       return;
     }
 
@@ -225,6 +232,10 @@ class SpeechService {
       return;
     }
 
+    _restartScheduled = false;
+    _continuousRestartTimer?.cancel();
+    _continuousRestartTimer = null;
+
     _lastRecognizedWords = '';
     _statusText = 'Слушаю...';
 
@@ -232,8 +243,8 @@ class SpeechService {
       await _stt.listen(
         onResult: _handleSTTResult,
         localeId: _currentLocaleId, // КРИТИЧЕСКИ ВАЖНО — без этого слушает на системном языке!
-        listenFor: const Duration(seconds: 15),
-        pauseFor: const Duration(seconds: 4),
+        listenFor: const Duration(seconds: 30),
+        pauseFor: const Duration(seconds: 3),
         partialResults: true,
         cancelOnError: false,
         listenMode: ListenMode.dictation,
@@ -252,17 +263,28 @@ class SpeechService {
 
   /// Остановить прослушивание
   Future<void> stopListening() async {
+    _restartScheduled = false;
+    _continuousRestartTimer?.cancel();
+    _continuousRestartTimer = null;
     // 🆕 v1.20.0: офлайн-транскрипция останавливается нативным флагом
     if (_offlineTranscribing) {
       _offlineTranscribing = false;
-      await _gigaAm.stopTranscribe();
+      try {
+        await _gigaAm.stopTranscribe();
+      } catch (e) {
+        debugPrint('⚠️ [GigaAM] stopTranscribe failed: $e');
+      }
       _statusText = 'Готово';
       _onListeningStateChanged.add(false);
       return;
     }
     if (!_isListening) return;
 
-    await _stt.stop();
+    try {
+      await _stt.stop();
+    } catch (e) {
+      debugPrint('⚠️ STT stop error: $e');
+    }
     _isListening = false;
     _statusText = 'Готово';
     _onListeningStateChanged.add(false);
@@ -354,11 +376,7 @@ class SpeechService {
     // Hands-free: продолжаем слушать после обработки (тот же контракт,
     // что в _handleSTTResult: рестарт только когда TTS замолчал)
     if (_continuousMode && !_isSpeaking) {
-      Future.delayed(const Duration(milliseconds: 800), () {
-        if (_continuousMode && !_isListening && !_isSpeaking) {
-          startListening();
-        }
-      });
+      _scheduleContinuousRestart(milliseconds: 800);
     }
   }
 
@@ -367,14 +385,34 @@ class SpeechService {
   /// Включить/выключить hands-free режим
   void setContinuousMode(bool enabled) {
     _continuousMode = enabled;
-    if (!enabled && _isListening) {
-      stopListening();
+    if (!enabled) {
+      _restartScheduled = false;
+      _continuousRestartTimer?.cancel();
+      _continuousRestartTimer = null;
+      if (_isListening || _offlineTranscribing) {
+        stopListening();
+      }
     }
     _statusText = enabled ? 'Hands-free режим активен' : 'Hands-free режим выключен';
   }
 
+  void _scheduleContinuousRestart({int milliseconds = 800}) {
+    if (!_continuousMode || _disposed) return;
+    if (_restartScheduled) return;
+    _restartScheduled = true;
+    _continuousRestartTimer?.cancel();
+    _continuousRestartTimer = Timer(Duration(milliseconds: milliseconds), () async {
+      _restartScheduled = false;
+      _continuousRestartTimer = null;
+      if (!_continuousMode || _disposed || _isListening || _offlineTranscribing || _isSpeaking) {
+        return;
+      }
+      await startListening();
+    });
+  }
+
   /// Озвучить текст
-  Future<void> speak(String text) async {
+  Future<void> speak(String text, {bool showStopButton = false}) async {
     if (text.isEmpty) {
       debugPrint('🔊 speak: empty text, skipping');
       return;
@@ -396,7 +434,19 @@ class SpeechService {
         _isListening = false;
         _onListeningStateChanged.add(false);
       }
+      if (_offlineTranscribing) {
+        _offlineTranscribing = false;
+        try {
+          await _gigaAm.stopTranscribe();
+        } catch (e) {
+          debugPrint('⚠️ [GigaAM] stopTranscribe before TTS failed: $e');
+        }
+        _onListeningStateChanged.add(false);
+      }
       _isSpeaking = true;
+      if (showStopButton) {
+        _onSpeakingStateChanged.add(true);
+      }
       // Убираем переносы строк - TTS их не озвучивает
       // Заменяем на паузу через точку или запятую
       final cleanText = text
@@ -408,19 +458,31 @@ class SpeechService {
       debugPrint('🔊 Speaking: $cleanText');
       final result = await _tts.speak(cleanText);
       debugPrint('🔊 speak result: $result');
-      _isSpeaking = false;
     } catch (e) {
       debugPrint('❌ speak error: $e');
-      _isSpeaking = false;
       // Пробуем переинициализировать при ошибке
       _isTTSReady = false;
+    } finally {
+      final wasSpeaking = _isSpeaking;
+      _isSpeaking = false;
+      if (wasSpeaking) {
+        _onSpeakingStateChanged.add(false);
+      }
+      // После озвучки в hands-free режиме возвращаем слушание.
+      if (_continuousMode && !_disposed) {
+        _scheduleContinuousRestart(milliseconds: 700);
+      }
     }
   }
 
   /// Остановить озвучивание
   Future<void> stopSpeaking() async {
     await _tts.stop();
+    final wasSpeaking = _isSpeaking;
     _isSpeaking = false; // 🆕 ручная остановка тоже снимает эхо-защиту
+    if (wasSpeaking) {
+      _onSpeakingStateChanged.add(false);
+    }
   }
 
   /// Обработка результата распознавания
@@ -461,11 +523,7 @@ class SpeechService {
       // сам себя и приложение начинало разговаривать с собой по кругу.
       // Рестарт выполнит completion-handler TTS после конца озвучки.
       if (_continuousMode && !_isSpeaking) {
-        Future.delayed(const Duration(milliseconds: 800), () {
-          if (_continuousMode && !_isListening && !_isSpeaking) {
-            startListening();
-          }
-        });
+        _scheduleContinuousRestart(milliseconds: 800);
       }
     }
   }
@@ -477,20 +535,13 @@ class SpeechService {
     _statusText = 'Ошибка: ${error.errorMsg}';
     _onListeningStateChanged.add(false);
     
-    // В hands-free режиме пробуем восстановиться
+    // В hands-free режиме пробуем восстановиться один раз.
     if (_continuousMode && error.permanent != true) {
-      Future.delayed(const Duration(seconds: 1), () {
-        if (_continuousMode && !_isListening) {
-          startListening();
-        }
-      });
-    } else if (error.permanent != true) {
-      // Для не-permanent ошибок уведомляем подписчика — home_screen решит что делать
-      // (например, перезапустить Vosk после STT сессии)
-      _onError.add(error.errorMsg);
-    } else {
-      _onError.add(error.errorMsg);
+      _scheduleContinuousRestart(milliseconds: 1200);
+      return;
     }
+
+    _onError.add(error.errorMsg);
   }
 
   /// Обработка статуса STT
@@ -503,11 +554,17 @@ class SpeechService {
         _statusText = 'Не слушаю';
         _isListening = false;
         _onListeningStateChanged.add(false);
+        if (_continuousMode && !_isSpeaking) {
+          _scheduleContinuousRestart(milliseconds: 1000);
+        }
         break;
       case 'done':
         _statusText = 'Готово';
         _isListening = false;
         _onListeningStateChanged.add(false);
+        if (_continuousMode && !_isSpeaking) {
+          _scheduleContinuousRestart(milliseconds: 1000);
+        }
         break;
     }
   }
@@ -517,6 +574,9 @@ class SpeechService {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _continuousRestartTimer?.cancel();
+    _continuousRestartTimer = null;
+    _restartScheduled = false;
     _stt.cancel();
     _tts.stop();
     // v1.20.0: не оставляем подписки на стримы синглтона GigaAM
@@ -527,6 +587,7 @@ class SpeechService {
     if (!_onListeningStateChanged.isClosed) _onListeningStateChanged.close();
     if (!_onError.isClosed) _onError.close();
     if (!_onCommand.isClosed) _onCommand.close();
+    if (!_onSpeakingStateChanged.isClosed) _onSpeakingStateChanged.close();
   }
 }
 
@@ -1072,6 +1133,34 @@ class VoiceInputParser {
   }
 
   /// Парсит пол из голосового ввода
+  static const List<String> _femaleAnimalAliases = [
+    'корова','коровы','корове','корову','коровой','коровка','бурёнка','буренка','телка','тёлка','телки','тёлки','нетель',
+    'кобыла','кобылы','кобыле','кобылу','кобылка',
+    'овца','овцы','овце','овцу','овечка',
+    'коза','козы','козе','козу','козочка',
+    'свиноматка','свиноматки','свиноматке','свиноматку','свинка',
+    'сука','суки','суке','суку',
+    'кошка','кошки','кошке','кошку',
+    'курица','курицы','курице','курицу','клуша',
+    'утка','утки','утке','утку',
+    'гусыня','гусыни','гусыне','гусыню',
+    'индейка','индейки','индейке','индюшка',
+  ];
+
+  static const List<String> _maleAnimalAliases = [
+    'бык','быка','быку','быком','бычок','бычка','бычку',
+    'жеребец','жеребца','жеребцу','конь','коня','коню','конём',
+    'баран','барана','барану','барашек',
+    'козел','козёл','козла','козлу','козлик',
+    'хряк','хряка','хряку','боров','борова',
+    'кобель','кобеля','кобелю',
+    'кот','кота','коту','котик',
+    'петух','петуха','петуху',
+    'селезень','селезня',
+    'гусак','гусака',
+    'индюк','индюка',
+  ];
+
   static GenderMatch? findGender(String input) {
     final lower = input.toLowerCase();
     
@@ -1108,6 +1197,24 @@ class VoiceInputParser {
     // Мужские местоимения — по границам слов (см. _malePronouns)
     for (final keyword in _malePronouns) {
       if (_containsWord(lower, keyword)) {
+        return GenderMatch(
+          gender: VoiceGender.male,
+          matchedAlias: keyword,
+        );
+      }
+    }
+
+    // Fallback: пол из названия животного (корова/бык/кобыла/конь и т.д.)
+    for (final keyword in _femaleAnimalAliases) {
+      if (lower.contains(keyword)) {
+        return GenderMatch(
+          gender: VoiceGender.female,
+          matchedAlias: keyword,
+        );
+      }
+    }
+    for (final keyword in _maleAnimalAliases) {
+      if (lower.contains(keyword)) {
         return GenderMatch(
           gender: VoiceGender.male,
           matchedAlias: keyword,
@@ -1401,6 +1508,24 @@ class VoiceInputParser {
     return null;
   }
 
+  /// Парсит количество голов/стадо
+  static int? parseHerdCount(String input) {
+    final lower = input.toLowerCase();
+    final patterns = [
+      RegExp(r'(?:стадо|группа|табун|отара|поголовье)\s*(\d+)'),
+      RegExp(r'(\d+)\s*(?:голов|головы|голова|штук|штуки|штука|животных)'),
+      RegExp(r'(?:на|для)\s*(\d+)\s*(?:голов|головы|голова|штук|штуки|штука|животных)'),
+    ];
+    for (final pattern in patterns) {
+      final m = pattern.firstMatch(lower);
+      if (m != null) {
+        final n = int.tryParse(m.group(1) ?? '');
+        if (n != null && n > 0 && n < 100000) return n;
+      }
+    }
+    return null;
+  }
+
   /// Полный парсинг голосового ввода
   static VoiceInputResult parse(String input, {List<String>? availableDrugs}) {
     final weight = parseWeight(input);
@@ -1408,6 +1533,7 @@ class VoiceInputParser {
     final animal = findAnimal(input);
     final gender = findGender(input);
     final age = findAge(input);
+    final herdCount = parseHerdCount(input);
     
     return VoiceInputResult(
       weight: weight,
@@ -1415,6 +1541,7 @@ class VoiceInputParser {
       animalMatch: animal,
       genderMatch: gender,
       ageMatch: age,
+      herdCount: herdCount,
       rawText: input,
     );
   }
@@ -1490,6 +1617,7 @@ class VoiceInputResult {
   final AnimalMatch? animalMatch;
   final GenderMatch? genderMatch;
   final AgeMatch? ageMatch;
+  final int? herdCount;
   final String rawText;
 
   const VoiceInputResult({
@@ -1498,6 +1626,7 @@ class VoiceInputResult {
     this.animalMatch,
     this.genderMatch,
     this.ageMatch,
+    this.herdCount,
     required this.rawText,
   });
 
@@ -1506,6 +1635,7 @@ class VoiceInputResult {
   bool get hasAnimal => animalMatch != null;
   bool get hasGender => genderMatch != null;
   bool get hasAge => ageMatch != null;
+  bool get hasHerdCount => herdCount != null && herdCount! > 0;
 
   /// Генерирует текст подсказки для пользователя
   String getHint() {

@@ -36,7 +36,6 @@ class GigaAmService {
 
   String _state = stateIdle;
   bool _enabled = false; // использовать GigaAM как движок распознавания
-  bool _prefsLoaded = false;
   String? _errorMessage;
   String _loadingMessage = '';
 
@@ -77,7 +76,6 @@ class GigaAmService {
     try {
       final prefs = await SharedPreferences.getInstance();
       _enabled = prefs.getBool('use_gigaam_engine') ?? false;
-      _prefsLoaded = true;
     } catch (e) {
       debugPrint('⚠️ [Dart] GigaAM prefs load failed: $e');
     }

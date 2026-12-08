@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 /// Раствор для инфузионной терапии
@@ -134,7 +133,6 @@ class FluidTherapyDatabase {
       }
     }
     final special = <FluidSpecialProtocol>[];
-    const spRaw = null;
     final spRaw2 = json['special_protocols'] as List<dynamic>?;
     if (spRaw2 != null) {
       for (int i = 0; i < spRaw2.length; i++) {
